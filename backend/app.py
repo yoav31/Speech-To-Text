@@ -116,6 +116,25 @@ def upload_audio():
     if not safe_name:
         return jsonify({"error": "Invalid filename"}), 400
 
+    # Already transcribed: return the stored transcription instead of
+    # running the model again.
+    video_name = os.path.splitext(safe_name)[0]
+    existing_lang = get_source_lang(video_name)
+    existing_text = get_transcribe(video_name, existing_lang) if existing_lang else None
+    if existing_text:
+        logger.info(
+            "Transcription already exists for %s (%s), skipping model",
+            video_name,
+            existing_lang,
+        )
+        return jsonify({
+            "message": "File already transcribed",
+            "video_name": video_name,
+            "language": target_lang,
+            "detected_language": existing_lang,
+            "transcribe": existing_text,
+        }), 200
+
     filepath = os.path.join(app.config["UPLOAD_FOLDER"], safe_name)
     file.save(filepath)
     logger.info("Saved uploaded file to: %s", filepath)
@@ -137,7 +156,6 @@ def upload_audio():
         logger.error("Transcription failed for %s: %s", safe_name, e)
         return jsonify({"error": f"Transcription failed: {e}"}), 500
 
-    video_name = os.path.splitext(safe_name)[0]
     add_new_video(video_name, transcribed_text, detected_lang, filepath)
 
     return jsonify({
