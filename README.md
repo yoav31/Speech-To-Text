@@ -96,13 +96,42 @@ The backend loads the model on startup (first start ≈ 30–60 s). Follow it wi
 
 ### Optional: Intel GPU acceleration (Windows + WSL2)
 
-By default transcription runs on the **CPU**, which works on any machine. On Windows with Docker Desktop (WSL2 backend) and an Intel GPU (Iris Xe / Arc), you can run it on the GPU instead — roughly 1.5–2× faster:
+By default transcription runs on the **CPU**, which works on any machine. On Windows with an Intel GPU (Iris Xe / Arc), you can run it on the GPU instead — roughly 1.5–2× faster.
+
+**Requirements** (no changes inside WSL are needed — the Intel GPU runtime is already included in the backend image):
+
+- Windows 11, or an up-to-date Windows 10
+- Docker Desktop using the **WSL 2** backend (the default; *Settings → General → Use the WSL 2 based engine*)
+- A recent Intel graphics driver installed on Windows (from Windows Update or [Intel](https://www.intel.com/content/www/us/en/download-center/home.html))
+
+**Run:**
 
 ```bash
 docker compose -f docker-compose.yml -f docker-compose.gpu.yml up -d --build
 ```
 
-To make this the default, uncomment `COMPOSE_FILE` in `.env`. The backend log shows which device is used (`initialized successfully on GPU` / `on CPU`); if the GPU can't be initialized it falls back to the CPU automatically.
+To make this the default, uncomment `COMPOSE_FILE` in `.env`.
+
+**Check that it works:**
+
+```bash
+docker compose logs backend
+```
+
+Look for the line `OpenVINO Whisper initialized successfully ...`:
+
+- `... on GPU` — the GPU is in use.
+- `... on CPU` — the GPU couldn't be initialized and the backend fell back to the CPU (it still works, just slower). The line before it shows the reason. The usual fix is updating the Intel graphics driver on Windows.
+
+**Troubleshooting:**
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| Backend falls back to `on CPU` | Old Intel driver, or no supported Intel GPU | Update the Intel graphics driver, then `docker compose restart backend` |
+| Container fails to start: `/dev/dxg: no such file or directory` | Not running Docker Desktop on WSL 2 (e.g. Hyper-V backend, Linux, macOS) | Switch Docker Desktop to the WSL 2 engine, or start without `docker-compose.gpu.yml` to run on the CPU |
+| Task Manager shows no GPU usage for any process | Windows doesn't attribute GPU work inside WSL to a process | Open *Performance → GPU* and switch one graph to **Compute** |
+
+This GPU setup is for Windows (WSL 2) only. Native Linux and macOS run on the CPU.
 
 ### Notes
 
