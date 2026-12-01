@@ -1,10 +1,15 @@
 # speech.py
 
+import gc
 import logging
 import os
+import re
 import subprocess
+import threading
+import zlib
 from string import punctuation
 import nltk
+import numpy as np
 from nltk.corpus import stopwords
 from nltk.tokenize import sent_tokenize, word_tokenize
 
@@ -12,13 +17,28 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 NLTK_DATA_DIR = "/usr/local/share/nltk_data"
-MODEL_DIR = os.getenv(
+
+# Hebrew uses the ivrit-ai fine-tune; every other language uses the
+# multilingual turbo model. Only one model is kept in memory at a time.
+HEBREW_MODEL_DIR = os.getenv(
+    "OPENVINO_WHISPER_DIR_HE",
+    "/app/models/whisper-ivrit-turbo-ov",
+)
+DEFAULT_MODEL_DIR = os.getenv(
     "OPENVINO_WHISPER_DIR",
-    "/app/models/whisper-small-ov",
+    "/app/models/whisper-large-v3-turbo-ov",
+)
+# Compiled GPU kernels are cached here so later loads skip recompilation.
+OPENVINO_CACHE_DIR = os.getenv(
+    "OPENVINO_CACHE_DIR",
+    "/root/.cache/openvino",
 )
 
 _whisper_engine = None
 _whisper_device = None
+_whisper_model_dir = None
+# Serializes model switching and inference across Flask request threads.
+_whisper_lock = threading.Lock()
 
 
 def ensure_nltk_data() -> None:
@@ -43,27 +63,52 @@ def ensure_nltk_data() -> None:
             )
 
 
-def init_whisper_engine():
-    global _whisper_engine, _whisper_device
+def model_dir_for_language(language: str) -> str:
+    return HEBREW_MODEL_DIR if language == "he" else DEFAULT_MODEL_DIR
+
+
+def init_whisper_engine(model_dir: str = DEFAULT_MODEL_DIR):
+    """Load model_dir, replacing whatever model is currently loaded.
+
+    Callers other than module import must hold _whisper_lock.
+    """
+    global _whisper_engine, _whisper_device, _whisper_model_dir
 
     import openvino_genai
 
-    if not os.path.isdir(MODEL_DIR):
+    if not os.path.isdir(model_dir):
         raise FileNotFoundError(
-            f"OpenVINO model directory not found: {MODEL_DIR}"
+            f"OpenVINO model directory not found: {model_dir}. "
+            "Create the models first with: docker compose run --rm model-setup"
         )
+
+    # Free the previous model before loading the next one, so only one
+    # model occupies (shared) GPU memory at a time.
+    if _whisper_engine is not None:
+        logger.info("Unloading Whisper model %s", _whisper_model_dir)
+        _whisper_engine = None
+        _whisper_model_dir = None
+        gc.collect()
+
+    os.makedirs(OPENVINO_CACHE_DIR, exist_ok=True)
 
     for device in ("GPU", "CPU"):
         try:
-            logger.info("Initializing OpenVINO Whisper on %s", device)
+            logger.info(
+                "Initializing OpenVINO Whisper %s on %s",
+                model_dir,
+                device,
+            )
 
             engine = openvino_genai.WhisperPipeline(
-                MODEL_DIR,
+                model_dir,
                 device,
+                CACHE_DIR=OPENVINO_CACHE_DIR,
             )
 
             _whisper_engine = engine
             _whisper_device = device
+            _whisper_model_dir = model_dir
 
             logger.info(
                 "OpenVINO Whisper initialized successfully on %s",
@@ -81,7 +126,8 @@ def init_whisper_engine():
     raise RuntimeError("Failed to initialize OpenVINO Whisper on GPU or CPU")
 
 
-def load_audio_16k(audio_path: str) -> list[float]:
+def load_audio_16k(audio_path: str):
+    """Decode any audio/video file to mono 16 kHz float32 (numpy array)."""
     cmd = [
         "ffmpeg",
         "-v", "error",
@@ -106,8 +152,6 @@ def load_audio_16k(audio_path: str) -> list[float]:
             or "FFmpeg audio conversion failed"
         )
 
-    import numpy as np
-
     audio = np.frombuffer(
         proc.stdout,
         dtype=np.float32,
@@ -116,40 +160,151 @@ def load_audio_16k(audio_path: str) -> list[float]:
     if audio.size == 0:
         raise ValueError("Audio file contains no audio samples")
 
-    return audio.tolist()
+    return audio
+
+
+# --- Long-audio handling -------------------------------------------------
+# Whisper decodes long audio in 30 s windows on its own, cutting blindly.
+# On recordings with long silences or noise this can trigger repetition
+# loops ("אהההה…", "לא, לא, לא, …") that swallow a whole window. We instead
+# cut the audio ourselves at the quietest points, skip silent chunks, and
+# retry any chunk whose output looks like a loop.
+
+SAMPLE_RATE = 16000
+FRAME = SAMPLE_RATE // 10          # 100 ms energy frames
+CHUNK_MAX_S = 28                   # stay below Whisper's 30 s window
+CHUNK_MIN_S = 12                   # don't cut chunks shorter than this
+SILENT_CHUNK_RATIO = 0.08          # chunk peak energy vs. file speech level
+LOOP_RETRY_REPETITION_PENALTY = 1.15
+
+_CHAR_RUN = re.compile(r"(\S)\1{7,}")          # same character 8+ times
+_WORD = re.compile(r"[^\s.,!?;:\"()\-–]+")
+
+
+def split_on_silence(audio):
+    """Return [(start, end)] sample ranges cut at the quietest moments."""
+    n_frames = len(audio) // FRAME
+    if n_frames <= CHUNK_MAX_S * 10:
+        return [(0, len(audio))]
+
+    frames = audio[: n_frames * FRAME].reshape(n_frames, FRAME)
+    rms = np.sqrt((frames ** 2).mean(axis=1))
+    # Smooth over 0.5 s so a cut lands in a real pause, not between syllables.
+    smooth = np.convolve(rms, np.ones(5) / 5, mode="same")
+
+    chunks = []
+    start = 0
+    while n_frames - start > CHUNK_MAX_S * 10:
+        lo = start + CHUNK_MIN_S * 10
+        hi = start + CHUNK_MAX_S * 10
+        cut = lo + int(np.argmin(smooth[lo:hi]))
+        chunks.append((start * FRAME, cut * FRAME))
+        start = cut
+    chunks.append((start * FRAME, len(audio)))
+
+    # Drop chunks that are essentially silence: Whisper hallucinates text
+    # ("תודה רבה", "Thank you.") on silent input.
+    speech_level = np.percentile(rms, 90)
+    voiced = []
+    for s, e in chunks:
+        peak = np.percentile(rms[s // FRAME: max(e // FRAME, s // FRAME + 1)], 95)
+        if peak >= SILENT_CHUNK_RATIO * speech_level:
+            voiced.append((s, e))
+    return voiced
+
+
+def looks_like_loop(text: str) -> bool:
+    if _CHAR_RUN.search(text):
+        return True
+    words = _WORD.findall(text)
+    # The same 1-4 word phrase repeated back-to-back many times.
+    for n in range(1, 5):
+        needed = 6 if n == 1 else 4
+        repeats = 1
+        for i in range(n, len(words) - n + 1, n):
+            if words[i:i + n] == words[i - n:i]:
+                repeats += 1
+                if repeats >= needed:
+                    return True
+            else:
+                repeats = 1
+    # Whisper's own heuristic: looped text compresses unusually well.
+    data = text.encode("utf-8")
+    return len(data) > 200 and len(data) / len(zlib.compress(data)) > 2.6
+
+
+def collapse_repetitions(text: str) -> str:
+    """Last resort for a chunk that still loops: keep one copy of a repeat."""
+    text = _CHAR_RUN.sub(lambda m: m.group(1) * 2, text)
+    for n in range(8, 0, -1):
+        phrase = r"([^\s.,!?]+(?:[\s,]+[^\s.,!?]+){%d})" % (n - 1)
+        text = re.sub(phrase + r"(?:[\s,.!?]+\1\b){2,}", r"\1", text)
+    return text
+
+
+def _generate_text(audio_chunk, language: str, **config) -> str:
+    result = _whisper_engine.generate(
+        audio_chunk.tolist(),
+        language=f"<|{language}|>",
+        task="transcribe",
+        **config,
+    )
+    texts = getattr(result, "texts", None)
+    if texts is None:
+        return str(result).strip()
+    return " ".join(p.strip() for p in texts if p and p.strip()).strip()
+
+
+def _transcribe_chunks(audio, language: str) -> str:
+    """Must be called while holding _whisper_lock."""
+    parts = []
+    chunks = split_on_silence(audio)
+    for idx, (s, e) in enumerate(chunks):
+        chunk = audio[s:e]
+        text = _generate_text(chunk, language)
+        if looks_like_loop(text):
+            logger.warning(
+                "Repetition loop in chunk %d/%d (%.0f-%.0fs), retrying",
+                idx + 1, len(chunks), s / SAMPLE_RATE, e / SAMPLE_RATE,
+            )
+            text = _generate_text(
+                chunk,
+                language,
+                repetition_penalty=LOOP_RETRY_REPETITION_PENALTY,
+            )
+            if looks_like_loop(text):
+                logger.warning("Chunk %d still loops, collapsing repeats", idx + 1)
+                text = collapse_repetitions(text)
+        # Near-silent chunks come back as just "..." — keep only real words.
+        if re.search(r"\w", text):
+            parts.append(text)
+    return " ".join(parts).strip()
 
 
 ensure_nltk_data()
-init_whisper_engine()
+# Preload the Hebrew model (the most common case) so startup fails fast
+# if the GPU/model setup is broken.
+init_whisper_engine(HEBREW_MODEL_DIR)
 
 
 def transcribe_audio(audio_path: str, user_language: str = None):
     audio = load_audio_16k(audio_path)
 
     language = user_language or "en"
+    model_dir = model_dir_for_language(language)
 
-    logger.info(
-        "Transcribing audio using OpenVINO on %s, language=%s",
-        _whisper_device,
-        language,
-    )
+    with _whisper_lock:
+        if _whisper_model_dir != model_dir:
+            init_whisper_engine(model_dir)
 
-    result = _whisper_engine.generate(
-        audio,
-        language=f"<|{language}|>",
-        task="transcribe",
-    )
+        logger.info(
+            "Transcribing audio using OpenVINO %s on %s, language=%s",
+            _whisper_model_dir,
+            _whisper_device,
+            language,
+        )
 
-    texts = getattr(result, "texts", None)
-
-    if texts is None:
-        text = str(result).strip()
-    else:
-        text = " ".join(
-            part.strip()
-            for part in texts
-            if part and part.strip()
-        ).strip()
+        text = _transcribe_chunks(audio, language)
 
     return text, language
 
