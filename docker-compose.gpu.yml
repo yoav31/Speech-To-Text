@@ -1,0 +1,20 @@
+# Optional: run Whisper on an Intel GPU (Iris Xe / Arc) under
+# Docker Desktop on Windows (WSL2).
+#
+# Use together with the main file:
+#   docker compose -f docker-compose.yml -f docker-compose.gpu.yml up -d --build
+# or set COMPOSE_FILE in .env (see .env.example) and just run `docker compose up`.
+#
+# Without this file the backend runs on the CPU. If the GPU can't be
+# initialized, the backend also falls back to the CPU automatically.
+services:
+  backend:
+    devices:
+      # WSL2 GPU paravirtualization device
+      - /dev/dxg:/dev/dxg
+    environment:
+      # WSL2 GPU bridge libraries (libdxcore / libd3d12)
+      LD_LIBRARY_PATH: /usr/lib/wsl/lib
+    volumes:
+      # Exposes the Windows Intel GPU driver to the container
+      - /usr/lib/wsl:/usr/lib/wsl:ro
