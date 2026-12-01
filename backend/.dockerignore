@@ -3,3 +3,7 @@ __pycache__
 .git
 .gitignore
 uploads
+# Whisper models are mounted as a volume at runtime (several GB)
+models
+# One-time setup scripts, run by the model-setup service
+scripts
