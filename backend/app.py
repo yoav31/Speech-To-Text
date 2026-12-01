@@ -2,10 +2,12 @@
 
 import logging
 import os
+import re
 import subprocess
+import unicodedata
+import uuid
 from flask import Flask, jsonify, request
 from flask_cors import CORS
-from werkzeug.utils import secure_filename
 from db import (
     add_new_video,
     add_summary,
@@ -44,6 +46,31 @@ app.config["UPLOAD_FOLDER"] = UPLOAD_FOLDER
 
 ALLOWED_LANGUAGES = {"en", "he", "ru"}
 VIDEO_EXTENSIONS = {".mp4", ".mov", ".mkv", ".avi"}
+MAX_VIDEO_NAME_LENGTH = 200  # videos.name is VARCHAR(255)
+
+
+def split_upload_filename(filename: str) -> tuple[str, str]:
+    """Return (display name, extension) for an uploaded file.
+
+    The display name keeps the original name in any language (e.g. Hebrew)
+    and is what the database and the UI use. It is never used as a path:
+    files are stored on disk under a generated name (see upload_audio).
+    """
+    # Browsers may send a full path ("C:\\fakepath\\x.mp4"); keep the last part.
+    base = re.split(r"[\\/]", filename)[-1]
+    base = unicodedata.normalize("NFC", base)
+    stem, ext = os.path.splitext(base)
+
+    # Drop control/format characters (e.g. RTL marks) and tidy whitespace.
+    stem = "".join(
+        ch for ch in stem if unicodedata.category(ch) not in ("Cc", "Cf")
+    )
+    stem = re.sub(r"\s+", " ", stem).strip()[:MAX_VIDEO_NAME_LENGTH]
+
+    ext = ext.lower()
+    if not re.fullmatch(r"\.[a-z0-9]{1,10}", ext):
+        ext = ""
+    return stem, ext
 
 
 def _has_audio_stream(media_path: str) -> bool:
@@ -112,32 +139,51 @@ def upload_audio():
         logger.error("Unsupported language: %s", target_lang)
         return jsonify({"error": "Unsupported language"}), 400
 
-    safe_name = secure_filename(file.filename)
-    if not safe_name:
+    video_name, ext = split_upload_filename(file.filename)
+    if not video_name:
         return jsonify({"error": "Invalid filename"}), 400
 
-    filepath = os.path.join(app.config["UPLOAD_FOLDER"], safe_name)
-    file.save(filepath)
-    logger.info("Saved uploaded file to: %s", filepath)
+    # Already transcribed: return the stored transcription instead of
+    # running the model again.
+    existing_lang = get_source_lang(video_name)
+    existing_text = get_transcribe(video_name, existing_lang) if existing_lang else None
+    if existing_text:
+        logger.info(
+            "Transcription already exists for %s (%s), skipping model",
+            video_name,
+            existing_lang,
+        )
+        return jsonify({
+            "message": "File already transcribed",
+            "video_name": video_name,
+            "language": target_lang,
+            "detected_language": existing_lang,
+            "transcribe": existing_text,
+        }), 200
 
-    ext = os.path.splitext(safe_name)[1].lower()
+    # Store under a generated ASCII name: the original name may contain any
+    # characters, and two uploads must never overwrite each other's file.
+    stored_name = f"{uuid.uuid4().hex}{ext}"
+    filepath = os.path.join(app.config["UPLOAD_FOLDER"], stored_name)
+    file.save(filepath)
+    logger.info("Saved uploaded file '%s' to: %s", video_name, filepath)
+
     try:
         if ext in VIDEO_EXTENSIONS:
             filepath = extract_audio_from_video(filepath)
         elif ext != ".wav":
             filepath = convert_to_wav(filepath)
     except Exception as e:
-        logger.error("Audio extraction/conversion failed for %s: %s", safe_name, e)
+        logger.error("Audio extraction/conversion failed for %s: %s", video_name, e)
         return jsonify({"error": f"Audio processing failed: {e}"}), 400
 
     try:
-        logger.info("Starting transcription for %s in language %s", safe_name, target_lang)
+        logger.info("Starting transcription for %s in language %s", video_name, target_lang)
         transcribed_text, detected_lang = transcribe_audio(filepath, user_language=target_lang)
     except Exception as e:
-        logger.error("Transcription failed for %s: %s", safe_name, e)
+        logger.error("Transcription failed for %s: %s", video_name, e)
         return jsonify({"error": f"Transcription failed: {e}"}), 500
 
-    video_name = os.path.splitext(safe_name)[0]
     add_new_video(video_name, transcribed_text, detected_lang, filepath)
 
     return jsonify({
